@@ -2021,10 +2021,15 @@ fn validate_export_folder(raw: Option<&str>) -> Result<String, String> {
         return Err("文件夹名不能包含 / \\ : * ? \" < > |".into());
     }
     // Windows 会忽略扩展名前后的空格：CON .txt 实际上仍是保留名 CON。
-    let head = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let head = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&head.as_str()) {
         return Err("这个文件夹名在 Windows 上是系统保留字".into());
@@ -4743,12 +4748,37 @@ mod tests {
     #[test]
     fn validate_export_folder_rejects_unsafe_names() {
         assert_eq!(validate_export_folder(None).unwrap(), DEFAULT_EXPORT_FOLDER);
-        assert_eq!(validate_export_folder(Some("  挑出来的  ")).unwrap(), "挑出来的");
+        assert_eq!(
+            validate_export_folder(Some("  挑出来的  ")).unwrap(),
+            "挑出来的"
+        );
         for bad in [
-            "", "   ", ".", "..", "...", "a/b", "a\\b", "../x", "C:", "a:b", "a*b", "a?b",
-            "a\"b", "a<b", "a>b", "a|b", "CON", "con.txt", "CON .txt", "com1.txt", "a\u{0000}b",
+            "",
+            "   ",
+            ".",
+            "..",
+            "...",
+            "a/b",
+            "a\\b",
+            "../x",
+            "C:",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "com1.txt",
+            "a\u{0000}b",
         ] {
-            assert!(validate_export_folder(Some(bad)).is_err(), "不该放过 {bad:?}");
+            assert!(
+                validate_export_folder(Some(bad)).is_err(),
+                "不该放过 {bad:?}"
+            );
         }
     }
 
@@ -4786,7 +4816,11 @@ mod tests {
             assert!(besided.join("选片清单.csv").exists());
 
             let csv = std::fs::read_to_string(besided.join("选片清单.csv")).unwrap();
-            let mine = root.join(sub).join("DSC_0001.NEF").to_string_lossy().to_string();
+            let mine = root
+                .join(sub)
+                .join("DSC_0001.NEF")
+                .to_string_lossy()
+                .to_string();
             let other = root
                 .join(if sub == "A" { "B" } else { "A" })
                 .join("DSC_0001.NEF")
@@ -4838,8 +4872,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.dirs.len(), 2);
-        assert!(root.join("A").join("挑出来的").join("DSC_0001.NEF").exists());
-        assert!(root.join("B").join("挑出来的").join("DSC_0001.JPG").exists());
+        assert!(root
+            .join("A")
+            .join("挑出来的")
+            .join("DSC_0001.NEF")
+            .exists());
+        assert!(root
+            .join("B")
+            .join("挑出来的")
+            .join("DSC_0001.JPG")
+            .exists());
         assert!(!root.join("A").join(DEFAULT_EXPORT_FOLDER).exists());
 
         let _ = std::fs::remove_dir_all(&root);
