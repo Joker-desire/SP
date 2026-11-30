@@ -256,3 +256,13 @@
 - **C 手动旋转**：`photos` 新增 `orientation_override`；统一用 `COALESCE(override, orientation)` 作有效方向（缩略图 / 详情 / 横竖分面 / 对焦框一致）；大图加「右转 90°」（`R`，D4 群运算）与「复原」。新列通过 `add_missing_columns` 补到老库。
 - **验证**：`cargo test --lib` 97 通过（新增 4 例）；真实 JPG（`DSC_1306.JPG`，方向 8）上 `orientation_from_source` 与预览补读一致；`tsc --noEmit` 通过。**Windows 实机（中文路径 + 那批无 EXIF 的手机 JPG）待用户验证**。
 - **已知边界**：被彻底剥光 EXIF 的图 A 档救不回来，靠 C 档手动掰正；导出仍复制原片、不写回旋转（旋转只影响 S·P 内的显示与分组）。
+
+## 后续反馈：#14 CR3 竖拍仍横躺（v0.5.5 实机，客户样本）
+
+> 来源：客户提供两张「横屏」图——`IMG_7192.CR3`（佳能 EOS RP，竖拍）与一张微信转存的 JPG。拿到真实文件后定位：JPG 是 1280×1920 竖像素、EXIF 被剥光 0 字段但本身已摆正，**不是它横躺**；横躺的是 CR3。
+
+- **根因**：CR3 用 ISO BMFF 容器，EXIF 不在 JPEG 的 APP1，而在 `moov/uuid` box 里的**标准 TIFF 段**（`II*\0`，偏移 320，Orientation=8，传感器像素 6240×4160 横）。`kamadak-exif` 读不了 BMFF；项目「抠内嵌 JPEG 再读 APP1」的兜底也失效——实测这张 CR3 的 3 张内嵌预览（6240×4160 / 1620×1080 / 160×120）**全都不带 APP1**。两条路都读不到 → orientation=NULL → 横像素直接铺进网格。
+- **实测铁证**：修复前 `real_jpeg_orientation_smoke` 跑这张 CR3 → 文件级方向 `None`、预览级方向 `None`。
+- **修复**：`thumb::orientation_from_tiff_bytes` 在文件前 1MB 里扫裸 TIFF 头（`II*\0` / `MM\0*`，大小端都支持），解析 IFD0 的 Orientation tag (0x0112)。接入 `orientation_from_source` 兜底链第三级（EXIF → 内嵌 JPEG → 裸 TIFF）。不依赖新库，CR3/NEF/DNG 通用；只读前 1MB，不为一个方向把几十 MB RAW 全读一遍。
+- **验证**：修复后同一张 CR3 补读到方向 **8**；新增合成 TIFF 大小端单测；全量 `cargo test` 98 通过（4 ignored）+ `cargo fmt --check` + `npm run build` 通过。
+- **已知边界**：`read_exif` 对 CR3 仍整体失败（走 Err 分支只补方向），所以 CR3 的 `taken_at`/相机/镜头字段为空——排序退化用 `mtime`，配对靠文件名不受影响，详情页时间显示文件时间。这次范围只修「横躺」；要补全 CR3 元数据需另做 TIFF/ExifIFD 字段解析。

@@ -656,7 +656,79 @@ pub fn orientation_from_jpeg_bytes(bytes: &[u8]) -> Option<i64> {
     find_orientation(&exif)
 }
 
-/// 从文件里补读方向：先读文件自身的 EXIF，读不到再从内嵌预览 JPEG 里找。
+/// 从一段字节里按 TIFF 结构找 IFD0 的 Orientation（1-8）。
+///
+/// 为什么需要它：佳能 CR3 用 ISO BMFF 容器，EXIF 不是普通 JPEG 的 APP1，
+/// 而是塞在 `moov/uuid` box 里的一段**标准 TIFF**（`II*\0` 开头）。
+/// `kamadak-exif` 读不了 BMFF 容器；内嵌 JPEG 预览又不带 APP1（实测 CR3 三张预览全无）。
+/// 于是两条常规路都断，方向读到 NULL，竖拍 RAW 横躺显示。
+///
+/// 这里直接在一定范围内扫 TIFF 头（`II*\0` / `MM\0*`），解析出 IFD0 里的
+/// Orientation tag (0x0112)。对 CR3 / NEF / DNG 都通用，且不依赖新依赖。
+///
+/// `limit` 是扫描窗口大小——TIFF 头一定在文件前部（CR3 实测在偏移 320），
+/// 只读前 1MB 既能覆盖所有真实素材，又不会为一个方向把几十 MB 的 RAW 全读一遍。
+fn orientation_from_tiff_bytes(bytes: &[u8]) -> Option<i64> {
+    const TAG_ORIENTATION: u16 = 0x0112;
+    const TYPE_SHORT: u16 = 3;
+
+    // 小端 II*\0 / 大端 MM\0*
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let (le, found) = if bytes[i..i + 4] == [b'I', b'I', b'*', 0] {
+            (true, true)
+        } else if bytes[i..i + 4] == [b'M', b'M', 0, b'*'] {
+            (false, true)
+        } else {
+            (false, false)
+        };
+        if found {
+            let rd16 = |p: usize| -> Option<u16> {
+                let b = bytes.get(p..p + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                })
+            };
+            let rd32 = |p: usize| -> Option<u32> {
+                let b = bytes.get(p..p + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+
+            // TIFF 头后 4 字节是 IFD0 相对头部的偏移
+            if let Some(ifd_rel) = rd32(i + 4) {
+                let ifd = i + ifd_rel as usize;
+                if let Some(n) = rd16(ifd) {
+                    // 字段数不要信到离谱的值——那是误判的 TIFF 头，不是真 EXIF
+                    if (1..=256).contains(&n) {
+                        for j in 0..n as usize {
+                            let e = ifd + 2 + j * 12;
+                            if rd16(e) == Some(TAG_ORIENTATION)
+                                && rd16(e + 2) == Some(TYPE_SHORT)
+                                && rd32(e + 4) == Some(1)
+                            {
+                                let v = rd16(e + 8)? as i64;
+                                if (1..=8).contains(&v) {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 2; // TIFF 头按 2 字节对齐步进
+    }
+    None
+}
+
+/// 从文件里补读方向：先读文件自身的 EXIF（JPEG/TIFF），读不到再从内嵌预览
+/// JPEG 里找，最后扫描文件前部的裸 TIFF 段（CR3 等 ISO BMFF 格式）。
 ///
 /// 只在扫描阶段 `read_exif` 整体失败 / 方向为空时调用，正常照片不会付这份开销。
 pub fn orientation_from_source(path: &Path) -> Option<i64> {
@@ -670,9 +742,22 @@ pub fn orientation_from_source(path: &Path) -> Option<i64> {
         }
     }
     // 文件级 EXIF 读不出来（或被剥得只剩方向在预览里）：退到内嵌 JPEG。
-    best_jpeg_from_file(path)
-        .ok()
-        .and_then(|(bytes, _)| orientation_from_jpeg_bytes(&bytes))
+    if let Ok((bytes, _)) = best_jpeg_from_file(path) {
+        if let Some(o) = orientation_from_jpeg_bytes(&bytes) {
+            return Some(o);
+        }
+    }
+    // CR3 这类 BMFF 容器：内嵌 JPEG 无 APP1，只能捞 moov/uuid 里的裸 TIFF 段。
+    // 只读前 1MB——TIFF 头总在文件前部，没必要为一个方向 mmap/读完整 RAW。
+    if let Ok(mut file) = File::open(path) {
+        use std::io::Read;
+        let mut head = vec![0u8; 1024 * 1024];
+        let n = file.read(&mut head).unwrap_or(0);
+        if let Some(o) = orientation_from_tiff_bytes(&head[..n]) {
+            return Some(o);
+        }
+    }
+    None
 }
 
 /// EXIF 方向值（1-8）→ image crate 的方向枚举。
@@ -1324,6 +1409,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 造一段最小 TIFF（只有 IFD0 的 Orientation 字段），用于测裸 TIFF 扫描。
+    fn make_tiff_orientation(le: bool, orient: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 8 + 2 + 12 + 4];
+        let w16 = |b: &mut [u8], p: usize, v: u16, le: bool| {
+            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            b[p..p + 2].copy_from_slice(&a);
+        };
+        let w32 = |b: &mut [u8], p: usize, v: u32, le: bool| {
+            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            b[p..p + 4].copy_from_slice(&a);
+        };
+        if le {
+            b[0..4].copy_from_slice(b"II*\0");
+        } else {
+            b[0..4].copy_from_slice(b"MM\0*");
+        }
+        w32(&mut b, 4, 8, le); // IFD0 偏移
+        w16(&mut b, 8, 1, le); // 1 个字段
+        w16(&mut b, 10, 0x0112, le); // Orientation
+        w16(&mut b, 12, 3, le); // SHORT
+        w32(&mut b, 14, 1, le); // count=1
+        w16(&mut b, 18, orient, le); // 值内联
+        b
+    }
+
+    #[test]
+    fn tiff_header_orientation_both_endian() {
+        assert_eq!(
+            orientation_from_tiff_bytes(&make_tiff_orientation(true, 8)),
+            Some(8)
+        );
+        assert_eq!(
+            orientation_from_tiff_bytes(&make_tiff_orientation(false, 6)),
+            Some(6)
+        );
+        // TIFF 头不在最开头（CR3 在偏移 320 的 uuid box 里）
+        let mut prefixed = vec![0u8; 320];
+        prefixed.extend_from_slice(&make_tiff_orientation(true, 8));
+        assert_eq!(orientation_from_tiff_bytes(&prefixed), Some(8));
+        // 方向值非法 → 不认
+        assert_eq!(
+            orientation_from_tiff_bytes(&make_tiff_orientation(true, 99)),
+            None
+        );
+        // 没有 TIFF 头 → None
+        assert_eq!(orientation_from_tiff_bytes(b"not a tiff at all"), None);
+    }
+
     /// 真实 JPG 的方向补读抽查。用于验证「EXIF 被转存工具写坏」时还能从预览补回方向。
     ///
     /// ```bash
@@ -1342,6 +1475,27 @@ mod tests {
         let o2 = orientation_from_jpeg_bytes(&bytes);
         println!("{sample}：路由 {route}，文件级方向 {o1:?}，预览级方向 {o2:?}");
         assert_eq!(o1, o2, "两条补读路径在真实 JPG 上应得到一致方向");
+    }
+
+    /// 真实 CR3（佳能 RAW）方向补读抽查。CR3 的 EXIF 在 ISO BMFF 的
+    /// moov/uuid 里，kamadak-exif 读不到、内嵌 JPEG 又不带 APP1，
+    /// 只能靠裸 TIFF 扫描兜底。竖拍 CR3 应补到方向 8（逆时针 90°）。
+    ///
+    /// ```bash
+    /// SP_CR3=/path/to/IMG_7192.CR3 \
+    ///   cargo test real_cr3_orientation -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "需要真实素材，通过 SP_CR3 指定"]
+    fn real_cr3_orientation_smoke() {
+        let Ok(sample) = std::env::var("SP_CR3") else {
+            eprintln!("未设置 SP_CR3，跳过");
+            return;
+        };
+        let o = orientation_from_source(Path::new(&sample));
+        println!("{sample}：方向 {o:?}");
+        assert!(o.is_some(), "CR3 应能从裸 TIFF 段补读到方向");
+        assert!((1..=8).contains(&o.unwrap()), "方向值应在 1-8");
     }
 
     /// 拿真实素材抽查。合成样本证明不了「真机能用」——不同机身的 NEF 布局、
