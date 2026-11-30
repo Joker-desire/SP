@@ -4103,6 +4103,17 @@ async function startScan(
     stopProgressiveRefresh();
 
     const changed = r.inserted + r.updated + r.removed;
+    if (changed > 0) {
+      // 扫描确实改动了图库（典型：这版新补到了 CR3 的方向）。渐进刷新期间，
+      // 卡片可能已按「方向还没写库」时的旧像素生成并缓存了横躺缩略图；内存缓存
+      // 按 id 命中就不会再向后端取图，于是方向补进库后网格仍旧是横的（大图走
+      // 另一套缓存、打开更晚，反而是正的）。这里一次性作废三档内存缓存，下面
+      // 的 refreshLibrary 重建卡片时会拿到旋转后的新图。磁盘旧缓存的 key 不含
+      // 新方向、本就不会命中，无需删除。changed === 0 时不动，避免每次启动白清。
+      gridCache.clear();
+      loupeCache.clear();
+      previewCache.clear();
+    }
     if (opts.quiet && changed === 0) {
       // 启动时的自动重扫：图库没变化就别重排界面，免得白闪一下
       setHint(`图库已是最新（${r.pairs.toLocaleString()} 张，检查用时 ${(r.elapsedMs / 1000).toFixed(1)} 秒）`);
