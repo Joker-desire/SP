@@ -274,3 +274,12 @@
 - **实现**：`thumb::TiffMeta` + `tiff_meta_from_bytes/file`，通用 TIFF 解析器支持大小端（`II*\0` / `MM\0*`）、SHORT/LONG 内联、ASCII/RATIONAL 外置偏移，并兼容标准 ExifIFD 指针跳转。`read_exif` 的 Err 分支从「只补方向」改为「用 TIFF 结果填满 ExifLite」；快门格式化抽成 `format_exposure` 与正常路共用。只读前 1MB，无新依赖。
 - **实测**：真实 `IMG_7192.CR3` 补全全部字段——Canon EOS RP / 序列号 408029000153 / RF24-105mm F4-7.1 IS STM / ISO 160 / f14 / 1/125s / 68mm / 2026-11-27 13:57:24 / 6240×4160，与直接解析 TIFF 字节一致。新增合成多字段大小端单测 + CR3 字段入库集成测试。
 - **剩余边界**：只支持裸 TIFF 里的上述标准 tag；更冷门的厂商私有 tag（如 Canon 的 CRS 参数）暂不解析。导出仍复制原片、不写回旋转（沿用 v0.5.5 的取舍）。
+
+## 后续反馈：#15 空目录提示指向错误的重扫入口（v0.5.5 实机）
+
+> 来源：v0.5.5 后客户「只剩 3 张」追问。追查发现扫描范围（`lastScopeDirs`）与全库统计口径不同是主因，另有一个提示文案把人指向了无用入口。
+
+- **问题**：一个子文件夹都没勾、根目录自己这层又没照片时（`r.pairs === 0 && includeDirs.length === 0`），`startScan` 提示「点『重扫』重新选择，勾上里面的子文件夹」。但顶栏「重新扫描」按钮（`elRescan`）只是沿用 `lastScopeDirs` 原范围重扫（`main.ts` `elRescan` 监听：`startScan(rootPath, { includeDirs: lastScopeDirs })`），**不会弹范围选择框**——用户照提示点它，扫的还是同一批空范围。
+- **修复**：文案改为指向顶栏「选择文件夹」（`elPick` → `pickFolder` → `useFolder`）。这条路径检测到子目录会弹 `openScopeModal` 让用户重新勾选范围，才是能真正改范围的入口。仅改文案（`main.ts:4116`），不动按钮行为——重扫沿用范围是有意设计（`lastScopeDirs` 注释），不该为这个提示改语义。
+- **验证**：`tsc --noEmit` + `npm run build` 通过。
+
