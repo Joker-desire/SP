@@ -133,7 +133,9 @@ SP_DB_PATH=/path/to/library.db cargo test real_db   # 先复制一份，别指�
 
 `orientation=None` 与 `orientation=1` 在缓存键里刻意区分：前者是「不知道方向」，后者是「确认正立」，混为一谈会让补读失效。
 
-**CR3 / ISO BMFF 的方向补读（v0.5.5 之后）**：佳能 CR3 把 EXIF 放在 `moov/uuid` box 里的标准 TIFF 段，不在 JPEG 的 APP1——`kamadak-exif` 读不了 BMFF，内嵌 JPEG 预览实测也不带 APP1，两条常规补读路都会断，竖拍 RAW 因此横躺。`thumb::orientation_from_source` 加了第三级兜底：`orientation_from_tiff_bytes` 在文件前 1MB 扫裸 TIFF 头（`II*\0` / `MM\0*`，大小端都支持），解析 IFD0 的 Orientation tag。只读前 1MB（TIFF 头总在文件前部），不为一个方向把几十 MB RAW 全读一遍；无新依赖，CR3/NEF/DNG 通用。真实样本 `IMG_7192.CR3`（EOS RP，方向 8）验证补读成功，**CR3 的 `taken_at` / 相机 / 镜头字段仍为空**（排序退化用 `mtime`，配对靠文件名不受影响）——补全元数据需另做 TIFF/ExifIFD 字段解析。
+**CR3 / ISO BMFF 的裸 TIFF 补读（v0.5.5 之后）**：佳能 CR3 把 EXIF 放在 `moov/uuid` box 里的标准 TIFF 段，不在 JPEG 的 APP1——`kamadak-exif` 读不了 BMFF，内嵌 JPEG 预览实测也不带 APP1，两条常规补读路都会断，竖拍 RAW 因此横躺。`thumb::tiff_meta_from_file` 在文件前 1MB 扫裸 TIFF 头（`II*\0` / `MM\0*`，大小端都支持），解析出一组标准 EXIF 字段；`orientation_from_source` 把它作为第三级兜底（EXIF → 内嵌 JPEG → 裸 TIFF），`read_exif` 的 Err 分支则用它填满 `ExifLite`。
+
+解析器 `tiff_meta_from_bytes` 支持 SHORT/LONG 内联值与 ASCII/RATIONAL 外置偏移，既能处理 CR3「两段独立 TIFF」（偏移 320 的 IFD0 放机型/时间/方向/传感器尺寸，偏移 712 的段把拍摄参数直接塞进自己的 IFD0），也兼容标准 JPEG/TIFF 通过 ExifIFD 指针（0x8769）串联的布局。只读前 1MB（TIFF 头总在文件前部），不为一个方向把几十 MB RAW 全读一遍；无新依赖，CR3/NEF/DNG 通用。真实样本 `IMG_7192.CR3`（EOS RP）验证：方向 8、机型、机身序列号、镜头、ISO、光圈、快门、焦距、拍摄时间、6240×4160 全部读全。厂商私有 tag（如 Canon CRS 参数）暂不解析。
 
 **还没做 / 已知取舍**（按「什么时候会真的需要它」排序，完整路线图见 [`DESIGN.md`](DESIGN.md)「十一、实施路线」）：
 

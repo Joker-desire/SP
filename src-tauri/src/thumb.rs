@@ -668,63 +668,264 @@ pub fn orientation_from_jpeg_bytes(bytes: &[u8]) -> Option<i64> {
 ///
 /// `limit` 是扫描窗口大小——TIFF 头一定在文件前部（CR3 实测在偏移 320），
 /// 只读前 1MB 既能覆盖所有真实素材，又不会为一个方向把几十 MB 的 RAW 全读一遍。
-fn orientation_from_tiff_bytes(bytes: &[u8]) -> Option<i64> {
-    const TAG_ORIENTATION: u16 = 0x0112;
-    const TYPE_SHORT: u16 = 3;
+/// 从裸 TIFF 段抠出的 EXIF 原始值。
+///
+/// CR3/CR2 这类 ISO BMFF 容器把 EXIF 塞在 `moov/uuid` 里的标准 TIFF 段，
+/// `kamadak-exif` 只认 JPEG APP1 / 独立 TIFF 文件，读不了它。这里直接扫
+/// 裸 TIFF 头解析，字段语义与 JPEG 的 EXIF 完全一致。业务解析（时间字符串、
+/// 快门格式化）留给 indexer，避免模块互相依赖。
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct TiffMeta {
+    pub taken_at_text: Option<String>,
+    pub camera_model: Option<String>,
+    pub camera_serial: Option<String>,
+    pub lens: Option<String>,
+    pub focal_len: Option<f64>,
+    pub aperture: Option<f64>,
+    pub exposure_secs: Option<f64>,
+    pub iso: Option<i64>,
+    pub orientation: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
 
-    // 小端 II*\0 / 大端 MM\0*
-    let mut i = 0usize;
-    while i + 4 <= bytes.len() {
-        let (le, found) = if bytes[i..i + 4] == [b'I', b'I', b'*', 0] {
-            (true, true)
-        } else if bytes[i..i + 4] == [b'M', b'M', 0, b'*'] {
-            (false, true)
+impl TiffMeta {
+    fn has_any(&self) -> bool {
+        self.taken_at_text.is_some()
+            || self.camera_model.is_some()
+            || self.camera_serial.is_some()
+            || self.lens.is_some()
+            || self.focal_len.is_some()
+            || self.aperture.is_some()
+            || self.exposure_secs.is_some()
+            || self.iso.is_some()
+            || self.orientation.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+    }
+
+    /// 后扫到的段只补当前空缺，不覆盖先扫到的主段。
+    fn merge_missing(&mut self, other: TiffMeta) {
+        macro_rules! fill {
+            ($($f:ident),* $(,)?) => { $( if self.$f.is_none() { self.$f = other.$f; } )* };
+        }
+        fill!(
+            taken_at_text,
+            camera_model,
+            camera_serial,
+            lens,
+            focal_len,
+            aperture,
+            exposure_secs,
+            iso,
+            orientation,
+            width,
+            height
+        );
+    }
+}
+
+/// 一个裸 TIFF 段的读取器。`start` 是 TIFF 头在整段字节里的绝对位置，
+/// 字段里的小偏移都相对它——这是 TIFF 规范，不是相对 IFD。
+struct TiffSeg<'a> {
+    bytes: &'a [u8],
+    start: usize,
+    le: bool,
+}
+
+impl<'a> TiffSeg<'a> {
+    fn rd16(&self, p: usize) -> Option<u16> {
+        let b = self.bytes.get(p..p + 2)?;
+        Some(if self.le {
+            u16::from_le_bytes([b[0], b[1]])
         } else {
-            (false, false)
-        };
-        if found {
-            let rd16 = |p: usize| -> Option<u16> {
-                let b = bytes.get(p..p + 2)?;
-                Some(if le {
-                    u16::from_le_bytes([b[0], b[1]])
-                } else {
-                    u16::from_be_bytes([b[0], b[1]])
-                })
-            };
-            let rd32 = |p: usize| -> Option<u32> {
-                let b = bytes.get(p..p + 4)?;
-                Some(if le {
-                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                } else {
-                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-                })
-            };
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    }
 
-            // TIFF 头后 4 字节是 IFD0 相对头部的偏移
-            if let Some(ifd_rel) = rd32(i + 4) {
-                let ifd = i + ifd_rel as usize;
-                if let Some(n) = rd16(ifd) {
-                    // 字段数不要信到离谱的值——那是误判的 TIFF 头，不是真 EXIF
-                    if (1..=256).contains(&n) {
-                        for j in 0..n as usize {
-                            let e = ifd + 2 + j * 12;
-                            if rd16(e) == Some(TAG_ORIENTATION)
-                                && rd16(e + 2) == Some(TYPE_SHORT)
-                                && rd32(e + 4) == Some(1)
-                            {
-                                let v = rd16(e + 8)? as i64;
-                                if (1..=8).contains(&v) {
-                                    return Some(v);
-                                }
-                            }
-                        }
+    fn rd32(&self, p: usize) -> Option<u32> {
+        let b = self.bytes.get(p..p + 4)?;
+        Some(if self.le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    }
+
+    /// 取字段值字节：≤4 字节内联在 value 区，否则 value 区是相对 TIFF 头的偏移。
+    fn value_bytes(&self, e: usize, typ: u16, count: u32) -> Option<&'a [u8]> {
+        let unit = match typ {
+            1 | 2 | 6 | 7 => 1,
+            3 => 2,
+            4 | 9 => 4,
+            5 | 10 => 8,
+            _ => return None,
+        };
+        let need = (count as usize).checked_mul(unit)?;
+        if need == 0 {
+            return None;
+        }
+        let value_pos = e.checked_add(8)?;
+        if need <= 4 {
+            self.bytes.get(value_pos..value_pos + need)
+        } else {
+            let p = self.start.checked_add(self.rd32(value_pos)? as usize)?;
+            self.bytes.get(p..p + need)
+        }
+    }
+
+    fn ascii(&self, e: usize, typ: u16, count: u32) -> Option<String> {
+        let b = self.value_bytes(e, typ, count)?;
+        let s: Vec<u8> = b.iter().copied().take_while(|&c| c != 0).collect();
+        let s = String::from_utf8_lossy(&s).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn uint(&self, e: usize, typ: u16, count: u32) -> Option<i64> {
+        if count == 0 {
+            return None;
+        }
+        let b = self.value_bytes(e, typ, count)?;
+        match typ {
+            3 => Some(if self.le {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            } as i64),
+            4 | 9 => Some(if self.le {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            } as i64),
+            _ => None,
+        }
+    }
+
+    fn rational(&self, e: usize, typ: u16, count: u32) -> Option<f64> {
+        if count == 0 {
+            return None;
+        }
+        let b = self.value_bytes(e, typ, count)?;
+        if b.len() < 8 {
+            return None;
+        }
+        let rd = |s: &[u8]| -> u32 {
+            if self.le {
+                u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+            } else {
+                u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+            }
+        };
+        let num = rd(&b[0..4]);
+        let den = rd(&b[4..8]);
+        if den == 0 {
+            None
+        } else {
+            Some(num as f64 / den as f64)
+        }
+    }
+}
+
+/// 解析一个 IFD，返回里面 ExifIFD 指针（tag 0x8769）的相对偏移（若有）。
+/// CR3 比较特殊：拍摄参数直接塞在第二个裸 TIFF 段的 IFD0 里，没有这个指针；
+/// 标准 JPEG/TIFF 则靠它把 IFD0 和 ExifIFD 串起来。两条路这里都覆盖。
+fn parse_tiff_ifd(seg: &TiffSeg, ifd: usize, out: &mut TiffMeta) -> Option<u32> {
+    let n = seg.rd16(ifd)?;
+    // 字段数离谱就当误判的 TIFF 头，别继续读下去
+    if !(1..=512).contains(&n) {
+        return None;
+    }
+    let mut exif_ptr = None;
+    for j in 0..n as usize {
+        let e = ifd.checked_add(2)?.checked_add(j.checked_mul(12)?)?;
+        let tag = match seg.rd16(e) {
+            Some(v) => v,
+            None => continue,
+        };
+        let typ = match seg.rd16(e + 2) {
+            Some(v) => v,
+            None => continue,
+        };
+        let count = match seg.rd32(e + 4) {
+            Some(v) => v,
+            None => continue,
+        };
+        match tag {
+            0x0100 => out.width = seg.uint(e, typ, count), // ImageWidth
+            0x0101 => out.height = seg.uint(e, typ, count), // ImageLength
+            0x0110 => out.camera_model = seg.ascii(e, typ, count), // Model
+            0x0112 => out.orientation = seg.uint(e, typ, count).filter(|v| (1..=8).contains(v)),
+            // DateTime 兜底：DateTimeOriginal / DateTimeDigitized 优先，后面会覆盖
+            0x0132 => {
+                if out.taken_at_text.is_none() {
+                    out.taken_at_text = seg.ascii(e, typ, count);
+                }
+            }
+            0x829a => out.exposure_secs = seg.rational(e, typ, count),
+            0x829d => out.aperture = seg.rational(e, typ, count),
+            0x8827 => out.iso = seg.uint(e, typ, count),
+            0x8769 => exif_ptr = seg.rd32(e + 8), // ExifIFD 指针内联 LONG
+            0x9003 => out.taken_at_text = seg.ascii(e, typ, count), // DateTimeOriginal
+            0x9004 => {
+                if out.taken_at_text.is_none() {
+                    out.taken_at_text = seg.ascii(e, typ, count);
+                }
+            }
+            0x920a => out.focal_len = seg.rational(e, typ, count),
+            0xa002 => out.width = seg.uint(e, typ, count), // PixelXDimension
+            0xa003 => out.height = seg.uint(e, typ, count), // PixelYDimension
+            0xa431 => out.camera_serial = seg.ascii(e, typ, count),
+            0xa434 => out.lens = seg.ascii(e, typ, count),
+            _ => {}
+        }
+    }
+    exif_ptr
+}
+
+/// 在一段字节里扫所有裸 TIFF 头，逐个解析并合并。
+/// TIFF 头按 2 字节步进找；`II*\0` / `MM\0*` 是很强的特征，误判概率极低，
+/// 再加 IFD 字段数校验兜底。
+pub fn tiff_meta_from_bytes(bytes: &[u8]) -> Option<TiffMeta> {
+    let mut out = TiffMeta::default();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let le = if bytes[i..i + 4] == [b'I', b'I', b'*', 0] {
+            true
+        } else if bytes[i..i + 4] == [b'M', b'M', 0, b'*'] {
+            false
+        } else {
+            i += 2;
+            continue;
+        };
+        let seg = TiffSeg {
+            bytes,
+            start: i,
+            le,
+        };
+        if let Some(rel) = seg.rd32(i + 4) {
+            if let Some(ifd0) = i.checked_add(rel as usize) {
+                let mut local = TiffMeta::default();
+                if let Some(exif_rel) = parse_tiff_ifd(&seg, ifd0, &mut local) {
+                    if let Some(exif_abs) = i.checked_add(exif_rel as usize) {
+                        parse_tiff_ifd(&seg, exif_abs, &mut local);
                     }
+                }
+                if local.has_any() {
+                    out.merge_missing(local);
                 }
             }
         }
-        i += 2; // TIFF 头按 2 字节对齐步进
+        i += 2;
     }
-    None
+    if out.has_any() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// 从文件里补读方向：先读文件自身的 EXIF（JPEG/TIFF），读不到再从内嵌预览
@@ -747,17 +948,27 @@ pub fn orientation_from_source(path: &Path) -> Option<i64> {
             return Some(o);
         }
     }
-    // CR3 这类 BMFF 容器：内嵌 JPEG 无 APP1，只能捞 moov/uuid 里的裸 TIFF 段。
-    // 只读前 1MB——TIFF 头总在文件前部，没必要为一个方向 mmap/读完整 RAW。
-    if let Ok(mut file) = File::open(path) {
-        use std::io::Read;
-        let mut head = vec![0u8; 1024 * 1024];
-        let n = file.read(&mut head).unwrap_or(0);
-        if let Some(o) = orientation_from_tiff_bytes(&head[..n]) {
-            return Some(o);
-        }
-    }
-    None
+    orientation_from_tiff_file(path)
+}
+
+/// 从文件前 1MB 里扫裸 TIFF 段补读元数据（CR3 等 ISO BMFF 容器）。
+/// TIFF 头总在文件前部，没必要为几个字段 mmap/读完整 RAW。
+pub fn tiff_meta_from_file(path: &Path) -> Option<TiffMeta> {
+    let head = read_tiff_head(path)?;
+    tiff_meta_from_bytes(&head)
+}
+
+fn orientation_from_tiff_file(path: &Path) -> Option<i64> {
+    tiff_meta_from_file(path).and_then(|m| m.orientation)
+}
+
+fn read_tiff_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let mut head = vec![0u8; 1024 * 1024];
+    let n = file.read(&mut head).ok()?;
+    head.truncate(n);
+    Some(head)
 }
 
 /// EXIF 方向值（1-8）→ image crate 的方向枚举。
@@ -1434,27 +1645,84 @@ mod tests {
         b
     }
 
+    /// 造一个含多个字段的 TIFF 段：IFD0 有 Orientation(SHORT 内联)、Model(ASCII 外置)、
+    /// FNumber(RATIONAL 外置)、ISO(SHORT 内联)。`le` 控制字节序。
+    /// 布局：TIFF 头(8) + IFD(2 + n*12 + 4) + 外置值区。
+    fn make_tiff_multi(le: bool, orient: u16, model: &str, fnum: (u32, u32), iso: u16) -> Vec<u8> {
+        let w16 = |b: &mut [u8], p: usize, v: u16| {
+            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            b[p..p + 2].copy_from_slice(&a);
+        };
+        let w32 = |b: &mut [u8], p: usize, v: u32| {
+            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            b[p..p + 4].copy_from_slice(&a);
+        };
+
+        // 4 个字段，IFD 占 2 + 4*12 + 4 = 54 字节，头 8 → 外置值区从 62 开始
+        let mut b = vec![0u8; 8 + 54 + 64];
+        if le {
+            b[0..4].copy_from_slice(b"II*\0");
+        } else {
+            b[0..4].copy_from_slice(b"MM\0*");
+        }
+        w32(&mut b, 4, 8); // IFD0 相对头偏移
+        w16(&mut b, 8, 4); // 字段数
+
+        let model_off = 62usize;
+        let fnum_off = model_off + 32;
+        let entries = [
+            (0x0112u16, 3u16, 1u32, orient as u32), // Orientation SHORT 内联
+            (0x0110, 2, model.len() as u32 + 1, model_off as u32), // Model ASCII 外置
+            (0x829d, 5, 1, fnum_off as u32),        // FNumber RATIONAL 外置
+            (0x8827, 3, 1, iso as u32),             // ISO SHORT 内联
+        ];
+        for (j, (tag, typ, cnt, val)) in entries.iter().enumerate() {
+            let e = 10 + j * 12;
+            w16(&mut b, e, *tag);
+            w16(&mut b, e + 2, *typ);
+            w32(&mut b, e + 4, *cnt);
+            // SHORT 内联值左对齐写在 value 区前 2 字节；其余类型 value 区是外置偏移
+            if *typ == 3 {
+                w16(&mut b, e + 8, *val as u16);
+            } else {
+                w32(&mut b, e + 8, *val);
+            }
+        }
+        b[model_off..model_off + model.len()].copy_from_slice(model.as_bytes());
+        w32(&mut b, fnum_off, fnum.0);
+        w32(&mut b, fnum_off + 4, fnum.1);
+        b
+    }
+
+    #[test]
+    fn tiff_meta_parses_all_field_types_both_endian() {
+        for le in [true, false] {
+            let bytes = make_tiff_multi(le, 6, "Canon EOS R5", (14, 1), 200);
+            let m = tiff_meta_from_bytes(&bytes).expect("应解析出元数据");
+            assert_eq!(m.orientation, Some(6), "le={le} 方向");
+            assert_eq!(
+                m.camera_model.as_deref(),
+                Some("Canon EOS R5"),
+                "le={le} 机型"
+            );
+            assert_eq!(m.aperture, Some(14.0), "le={le} 光圈");
+            assert_eq!(m.iso, Some(200), "le={le} ISO");
+        }
+    }
+
     #[test]
     fn tiff_header_orientation_both_endian() {
-        assert_eq!(
-            orientation_from_tiff_bytes(&make_tiff_orientation(true, 8)),
-            Some(8)
-        );
-        assert_eq!(
-            orientation_from_tiff_bytes(&make_tiff_orientation(false, 6)),
-            Some(6)
-        );
+        let orient_of = |b: &[u8]| tiff_meta_from_bytes(b).and_then(|m| m.orientation);
+        assert_eq!(orient_of(&make_tiff_orientation(true, 8)), Some(8));
+        assert_eq!(orient_of(&make_tiff_orientation(false, 6)), Some(6));
         // TIFF 头不在最开头（CR3 在偏移 320 的 uuid box 里）
         let mut prefixed = vec![0u8; 320];
         prefixed.extend_from_slice(&make_tiff_orientation(true, 8));
-        assert_eq!(orientation_from_tiff_bytes(&prefixed), Some(8));
+        assert_eq!(orient_of(&prefixed), Some(8));
         // 方向值非法 → 不认
-        assert_eq!(
-            orientation_from_tiff_bytes(&make_tiff_orientation(true, 99)),
-            None
-        );
+        assert_eq!(orient_of(&make_tiff_orientation(true, 99)), None);
         // 没有 TIFF 头 → None
-        assert_eq!(orientation_from_tiff_bytes(b"not a tiff at all"), None);
+        assert_eq!(orient_of(b"not a tiff at all"), None);
     }
 
     /// 真实 JPG 的方向补读抽查。用于验证「EXIF 被转存工具写坏」时还能从预览补回方向。
@@ -1492,10 +1760,42 @@ mod tests {
             eprintln!("未设置 SP_CR3，跳过");
             return;
         };
-        let o = orientation_from_source(Path::new(&sample));
-        println!("{sample}：方向 {o:?}");
+        let path = Path::new(&sample);
+
+        // 方向：老的三条兜底路也要通，保证只补方向的调用方不受影响
+        let o = orientation_from_source(path);
+        println!("方向（三条兜底）: {o:?}");
         assert!(o.is_some(), "CR3 应能从裸 TIFF 段补读到方向");
         assert!((1..=8).contains(&o.unwrap()), "方向值应在 1-8");
+
+        // 全部字段：CR3 的两段 TIFF（IFD0 + 拍摄参数）都要读全
+        let meta = tiff_meta_from_file(path).expect("CR3 应能解析出 TIFF 元数据");
+        println!("{sample} 的 TIFF 元数据: {meta:?}");
+        assert_eq!(meta.orientation, Some(8), "竖拍方向");
+        assert_eq!(meta.camera_model.as_deref(), Some("Canon EOS RP"), "机型");
+        assert_eq!(
+            meta.camera_serial.as_deref(),
+            Some("408029000153"),
+            "机身序列号"
+        );
+        assert_eq!(
+            meta.lens.as_deref(),
+            Some("RF24-105mm F4-7.1 IS STM"),
+            "镜头"
+        );
+        assert_eq!(meta.iso, Some(160), "ISO");
+        assert_eq!(meta.aperture, Some(14.0), "光圈");
+        assert!(
+            (meta.exposure_secs.unwrap() - 0.008).abs() < 0.0001,
+            "快门秒数"
+        );
+        assert_eq!(meta.focal_len, Some(68.0), "焦距");
+        assert_eq!(meta.width, Some(6240), "像素宽");
+        assert_eq!(meta.height, Some(4160), "像素高");
+        assert!(
+            meta.taken_at_text.as_deref() == Some("2026:11:27 13:57:24"),
+            "拍摄时间"
+        );
     }
 
     /// 拿真实素材抽查。合成样本证明不了「真机能用」——不同机身的 NEF 布局、

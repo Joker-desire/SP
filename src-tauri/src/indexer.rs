@@ -721,11 +721,27 @@ fn read_exif(path: &Path) -> Result<ExifLite> {
     let mut br = std::io::BufReader::new(file);
     let exif = match exif::Reader::new().read_from_container(&mut br) {
         Ok(exif) => exif,
-        // 整段 EXIF 读不出来（微信转存把 APP1 写坏了很常见）：这里不再一走了之。
-        // 其他字段留空可以接受，但方向必须再单独补一次——手机竖拍靠它摆正。
+        // 整段 EXIF 读不出来：要么是被微信转存剥坏 APP1 的 JPG，要么是 CR3/CR2
+        // 这类把 EXIF 藏在 moov/uuid 裸 TIFF 段的 RAW。两条兜底路都走一遍：
+        // 先扫裸 TIFF 段（CR3 全部字段都在里面），再退到内嵌预览 JPEG 的方向。
         Err(_) => {
             let mut out = ExifLite::default();
-            out.orientation = crate::thumb::orientation_from_source(path);
+            if let Some(t) = crate::thumb::tiff_meta_from_file(path) {
+                out.taken_at = t.taken_at_text.as_deref().and_then(parse_exif_datetime);
+                out.camera_model = t.camera_model;
+                out.camera_serial = t.camera_serial;
+                out.lens = t.lens;
+                out.focal_len = t.focal_len;
+                out.aperture = t.aperture;
+                out.shutter = t.exposure_secs.map(format_exposure);
+                out.iso = t.iso;
+                out.orientation = t.orientation;
+                out.width = t.width;
+                out.height = t.height;
+            }
+            if out.orientation.is_none() {
+                out.orientation = crate::thumb::orientation_from_source(path);
+            }
             // 补到方向才算「部分读出来」；没补到就维持 Err，让 exifFailed 统计如实反映。
             return out
                 .orientation
@@ -766,15 +782,9 @@ fn read_exif(path: &Path) -> Result<ExifLite> {
 
     out.aperture = exif.get_field(Tag::FNumber, In::PRIMARY).and_then(as_f64);
 
-    out.shutter = exif.get_field(Tag::ExposureTime, In::PRIMARY).map(|f| {
-        let secs = as_f64(f).unwrap_or(0.0);
-        if secs > 0.0 && secs < 1.0 {
-            let denom = (1.0 / secs).round() as i64;
-            format!("1/{denom}")
-        } else {
-            format!("{secs}s")
-        }
-    });
+    out.shutter = exif
+        .get_field(Tag::ExposureTime, In::PRIMARY)
+        .map(|f| format_exposure(as_f64(f).unwrap_or(0.0)));
 
     out.iso = exif
         .get_field(Tag::PhotographicSensitivity, In::PRIMARY)
@@ -838,6 +848,15 @@ fn as_u32(f: &exif::Field) -> Option<u32> {
 }
 
 /// 解析 EXIF 时间串 `2026:09:16 10:12:44` → epoch 秒。
+/// 曝光时间（秒）→ 展示文本：不足 1 秒写成 1/125 这种分数，否则写 2s。
+fn format_exposure(secs: f64) -> String {
+    if secs > 0.0 && secs < 1.0 {
+        format!("1/{}", (1.0 / secs).round() as i64)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn parse_exif_datetime(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, time) = s.split_once(' ')?;
@@ -883,6 +902,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// CR3 把 EXIF 藏在 moov/uuid 的裸 TIFF 段里，kamadak-exif 读不了。
+    /// 扫描时应从裸 TIFF 段把方向、机型、ISO 等字段一起写进库。
+    #[test]
+    fn cr3_tiff_fields_are_indexed() {
+        // 造一个最小 TIFF 段：IFD0 放 Orientation(6) + Model(ASCII) + ISO(200)
+        let mut tiff = vec![0u8; 8 + 2 + 3 * 12 + 4 + 32];
+        tiff[0..4].copy_from_slice(b"II*\0");
+        tiff[4..8].copy_from_slice(&8u32.to_le_bytes()); // IFD0 偏移
+        tiff[8..10].copy_from_slice(&3u16.to_le_bytes()); // 3 个字段
+        let entries = [
+            (0x0112u16, 3u16, 1u32, 6u32), // Orientation SHORT 内联
+            (0x0110, 2, 5, 62),            // Model "Canon" ASCII 外置
+            (0x8827, 3, 1, 200),           // ISO SHORT 内联
+        ];
+        for (j, (tag, typ, cnt, val)) in entries.iter().enumerate() {
+            let e = 10 + j * 12;
+            tiff[e..e + 2].copy_from_slice(&tag.to_le_bytes());
+            tiff[e + 2..e + 4].copy_from_slice(&typ.to_le_bytes());
+            tiff[e + 4..e + 8].copy_from_slice(&cnt.to_le_bytes());
+            if *typ == 3 {
+                tiff[e + 8..e + 10].copy_from_slice(&(*val as u16).to_le_bytes());
+            } else {
+                tiff[e + 8..e + 12].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        tiff[62..67].copy_from_slice(b"Canon");
+
+        // 前面垫 320 字节，模拟 CR3 的 ISO BMFF box 头
+        let dir = temp_dir("cr3-tiff");
+        let mut cr3 = vec![0u8; 320];
+        cr3.extend_from_slice(&tiff);
+        std::fs::write(dir.join("IMG_9001.CR3"), &cr3).unwrap();
+
+        let db = Arc::new(Mutex::new(crate::db::open_in_memory().unwrap()));
+        let s = scan(&dir, &db).unwrap();
+        assert_eq!(s.scanned, 1, "CR3 应被识别");
+
+        let (orient, model, iso, exif_ok): (Option<i64>, Option<String>, Option<i64>, i64) = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT orientation, camera_model, iso, exif_ok FROM photos LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(orient, Some(6), "裸 TIFF 段的方向应入库");
+        assert_eq!(model.as_deref(), Some("Canon"), "裸 TIFF 段的机型应入库");
+        assert_eq!(iso, Some(200), "裸 TIFF 段的 ISO 应入库");
+        assert_eq!(exif_ok, 1, "补到字段应算部分读出");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

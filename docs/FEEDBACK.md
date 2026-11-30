@@ -265,4 +265,12 @@
 - **实测铁证**：修复前 `real_jpeg_orientation_smoke` 跑这张 CR3 → 文件级方向 `None`、预览级方向 `None`。
 - **修复**：`thumb::orientation_from_tiff_bytes` 在文件前 1MB 里扫裸 TIFF 头（`II*\0` / `MM\0*`，大小端都支持），解析 IFD0 的 Orientation tag (0x0112)。接入 `orientation_from_source` 兜底链第三级（EXIF → 内嵌 JPEG → 裸 TIFF）。不依赖新库，CR3/NEF/DNG 通用；只读前 1MB，不为一个方向把几十 MB RAW 全读一遍。
 - **验证**：修复后同一张 CR3 补读到方向 **8**；新增合成 TIFF 大小端单测；全量 `cargo test` 98 通过（4 ignored）+ `cargo fmt --check` + `npm run build` 通过。
-- **已知边界**：`read_exif` 对 CR3 仍整体失败（走 Err 分支只补方向），所以 CR3 的 `taken_at`/相机/镜头字段为空——排序退化用 `mtime`，配对靠文件名不受影响，详情页时间显示文件时间。这次范围只修「横躺」；要补全 CR3 元数据需另做 TIFF/ExifIFD 字段解析。
+
+### 同分支追加：CR3 元数据补全
+
+用户确认「一起补全」后，把方向专用解析升级为通用 TIFF 字段解析。
+
+- **发现**：这张 CR3 里有**两段**裸 TIFF——偏移 320 的 IFD0（Make / Model / DateTime / Orientation / ImageWidth/Length），偏移 712 的第二个 TIFF 段直接放拍摄参数（没有标准的 ExifIFD 指针 0x8769，字段塞在它自己的 IFD0 里）：DateTimeOriginal、ExposureTime、FNumber、ISO、FocalLength、PixelXDimension/YDimension、BodySerialNumber、LensModel。
+- **实现**：`thumb::TiffMeta` + `tiff_meta_from_bytes/file`，通用 TIFF 解析器支持大小端（`II*\0` / `MM\0*`）、SHORT/LONG 内联、ASCII/RATIONAL 外置偏移，并兼容标准 ExifIFD 指针跳转。`read_exif` 的 Err 分支从「只补方向」改为「用 TIFF 结果填满 ExifLite」；快门格式化抽成 `format_exposure` 与正常路共用。只读前 1MB，无新依赖。
+- **实测**：真实 `IMG_7192.CR3` 补全全部字段——Canon EOS RP / 序列号 408029000153 / RF24-105mm F4-7.1 IS STM / ISO 160 / f14 / 1/125s / 68mm / 2026-11-27 13:57:24 / 6240×4160，与直接解析 TIFF 字节一致。新增合成多字段大小端单测 + CR3 字段入库集成测试。
+- **剩余边界**：只支持裸 TIFF 里的上述标准 tag；更冷门的厂商私有 tag（如 Canon 的 CRS 参数）暂不解析。导出仍复制原片、不写回旋转（沿用 v0.5.5 的取舍）。
