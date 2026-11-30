@@ -2020,7 +2020,8 @@ fn validate_export_folder(raw: Option<&str>) -> Result<String, String> {
     if name.chars().any(|c| BAD.contains(&c)) {
         return Err("文件夹名不能包含 / \\ : * ? \" < > |".into());
     }
-    let head = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Windows 会忽略扩展名前后的空格：CON .txt 实际上仍是保留名 CON。
+    let head = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -4745,7 +4746,7 @@ mod tests {
         assert_eq!(validate_export_folder(Some("  挑出来的  ")).unwrap(), "挑出来的");
         for bad in [
             "", "   ", ".", "..", "...", "a/b", "a\\b", "../x", "C:", "a:b", "a*b", "a?b",
-            "a\"b", "a<b", "a>b", "a|b", "CON", "com1.txt", "a\u{0000}b",
+            "a\"b", "a<b", "a>b", "a|b", "CON", "con.txt", "CON .txt", "com1.txt", "a\u{0000}b",
         ] {
             assert!(validate_export_folder(Some(bad)).is_err(), "不该放过 {bad:?}");
         }

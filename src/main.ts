@@ -3721,13 +3721,18 @@ async function runExport() {
       lines.push(`${label}<span class="result-path">${escapeHtml(summary.manifest)}</span>`);
     } else if (summary.files > 0) {
       lines.push("未生成清单（需要的话在导出选项里勾选）");
+    } else if (summary.photos > 0) {
+      lines.push(
+        `这 <strong>${summary.photos.toLocaleString()}</strong> 张照片的原文件已经不在磁盘上，没生成清单`
+      );
     } else {
       lines.push("这次没有可导出的文件，也没有生成清单");
     }
     showExportResult(lines.join("<br>"));
     elExportReveal.textContent =
       beside && summary.manifests.length > 0 ? "打开第一份清单所在文件夹" : "打开目标文件夹";
-    elExportReveal.hidden = summary.manifests.length === 0 && summary.dirs.length === 0;
+    // 一个文件都没落到磁盘、也没有清单时，别给一个点了没东西看的按钮
+    elExportReveal.hidden = summary.files === 0 && summary.manifests.length === 0;
     setHint(`导出完成（用时 ${(summary.elapsedMs / 1000).toFixed(1)} 秒）。原片一张没动。`);
   } catch (e) {
     showExportResult(`导出失败：${escapeHtml(String(e))}`);
