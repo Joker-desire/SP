@@ -190,6 +190,10 @@ interface CacheStats {
 interface ExportSummary {
   dest: string;
   manifest: string;
+  /** 所有实际写入的目录；beside 模式下可能有多个 */
+  dirs: string[];
+  /** 每个目录一份清单，与 dirs 一一对应 */
+  manifests: string[];
   photos: number;
   files: number;
   copied: number;
@@ -383,6 +387,8 @@ const elLensMore = $<HTMLButtonElement>("#btn-lens-more");
 
 const SIDEBAR_KEY = "sp:sidebar";
 const FACET_COLLAPSE_KEY = "sp:facet-collapse";
+/** 「导出到原片文件夹」用的子文件夹名，记住上次填的。 */
+const EXPORT_FOLDER_KEY = "sp:export-folder";
 /** 镜头超过这个数就先收起尾巴，用户点过「显示全部」才摊开。 */
 const LENS_PREVIEW = 6;
 
@@ -481,6 +487,10 @@ const elExportModal = $<HTMLElement>("#export-modal");
 const elExportScope = $<HTMLElement>("#export-scope");
 const elExportMode = $<HTMLElement>("#export-mode");
 const elExportFiles = $<HTMLElement>("#export-files");
+const elExportManifestField = $<HTMLElement>("#export-manifest-field");
+const elExportManifest = $<HTMLInputElement>("#export-manifest");
+const elExportFolderField = $<HTMLElement>("#export-folder-field");
+const elExportFolder = $<HTMLInputElement>("#export-folder");
 const elExportTemplate = $<HTMLInputElement>("#export-template");
 const elExportCancel = $<HTMLButtonElement>("#export-cancel");
 const elExportConfirm = $<HTMLButtonElement>("#export-confirm");
@@ -3511,6 +3521,28 @@ function currentChoice(group: HTMLElement): string {
   return group.querySelector<HTMLInputElement>("input:checked")?.value ?? "";
 }
 
+/** beside 模式不用选目录，按钮文案得跟着模式走，别让用户去点一个不存在的目录框。 */
+function exportConfirmLabel(): string {
+  return currentChoice(elExportMode) === "beside" ? "直接导出" : "选择文件夹并导出";
+}
+
+function syncExportModeUi() {
+  const mode = currentChoice(elExportMode);
+  const beside = mode === "beside";
+  elExportFolderField.hidden = !beside;
+  // list 模式整件事就是出清单，开关没有意义，藏起来免得让人以为能关掉
+  elExportManifestField.hidden = mode === "list";
+  elExportConfirm.textContent = exportConfirmLabel();
+}
+
+elExportFolder.value = localStorage.getItem(EXPORT_FOLDER_KEY)?.trim() || "精选";
+elExportFolder.addEventListener("change", () => {
+  const name = elExportFolder.value.trim();
+  if (name) localStorage.setItem(EXPORT_FOLDER_KEY, name);
+});
+elExportMode.addEventListener("change", syncExportModeUi);
+syncExportModeUi();
+
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"]/g, (c) =>
     c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;"
@@ -3568,7 +3600,7 @@ async function openExportDialog() {
   elExportProgress.hidden = true;
   elExportResult.hidden = true;
   elExportReveal.hidden = true;
-  elExportConfirm.textContent = "选择文件夹并导出";
+  syncExportModeUi();
   // 只有图库真的是空的才没得导——「全部」这一项任何时候都能用；
   // 图库空但网格里有选中项（极端情况）也允许导出
   elExportConfirm.disabled = total === 0 && picked.length === 0;
@@ -3587,9 +3619,12 @@ elExportModal.addEventListener("click", (e) => {
 
 elExportReveal.addEventListener("click", () => {
   if (!lastExport) return;
-  // 在访达/资源管理器里把清单文件选出来，比只给一个路径有用
-  void revealItemInDir(lastExport.manifest).catch(() => {
-    setHint(`清单在：${lastExport?.manifest ?? ""}`);
+  // 有清单就选出来；没勾清单时退回到第一个目标目录，
+  // 免得默认不写 CSV 之后连导出结果都打不开看。
+  const target = lastExport.manifest || lastExport.dirs[0] || "";
+  if (!target) return;
+  void revealItemInDir(target).catch(() => {
+    setHint(`位置在：${target}`);
   });
 });
 
@@ -3602,16 +3637,25 @@ async function runExport() {
   const mode = currentChoice(elExportMode);
   const files = currentChoice(elExportFiles) || "both";
   const template = elExportTemplate.value.trim() || "{name}";
+  const beside = mode === "beside";
+  const folder = beside ? elExportFolder.value.trim() || "精选" : "";
+  const manifest = mode === "list" || elExportManifest.checked;
   if (!scope || !mode) return;
 
   // 必须先禁用再弹目录框：open() 是异步的，等它返回才禁用的话，
-  // 连点两下会弹出两个目录框、跑两次导出。
+  // 连点两下会弹出两个目录框、跑两次导出。beside 模式没有目录框，直接开跑。
   if (elExportConfirm.disabled) return;
   elExportConfirm.disabled = true;
-  const dest = await open({ directory: true, multiple: false, title: "导出到哪个文件夹" });
-  if (typeof dest !== "string") {
-    elExportConfirm.disabled = false;
-    return;
+  let dest = "";
+  if (beside) {
+    localStorage.setItem(EXPORT_FOLDER_KEY, folder);
+  } else {
+    const picked = await open({ directory: true, multiple: false, title: "导出到哪个文件夹" });
+    if (typeof picked !== "string") {
+      elExportConfirm.disabled = false;
+      return;
+    }
+    dest = picked;
   }
 
   elExportProgress.hidden = false;
@@ -3643,11 +3687,13 @@ async function runExport() {
       mode,
       scope: files,
       template,
+      folder,
+      manifest,
     });
     lastExport = summary;
 
     const lines: string[] = [];
-    if (mode === "copy") {
+    if (mode !== "list") {
       lines.push(
         `复制了 <strong>${summary.copied.toLocaleString()}</strong> 个文件（${fmtBytes(summary.bytes)}），` +
           `涉及 <strong>${summary.photos.toLocaleString()}</strong> 张照片`
@@ -3663,9 +3709,25 @@ async function runExport() {
     } else {
       lines.push(`清单里共 <strong>${summary.photos.toLocaleString()}</strong> 张照片，没有复制文件`);
     }
-    lines.push(`清单：<span class="result-path">${escapeHtml(summary.manifest)}</span>`);
+    if (beside) {
+      lines.push(
+        `分别写进 <strong>${summary.dirs.length}</strong> 个「${escapeHtml(folder)}」文件夹`
+      );
+    }
+    if (summary.manifests.length > 0) {
+      const label = beside
+        ? `清单 ${summary.manifests.length} 份（每个文件夹一份），第一份：`
+        : "清单：";
+      lines.push(`${label}<span class="result-path">${escapeHtml(summary.manifest)}</span>`);
+    } else if (summary.files > 0) {
+      lines.push("未生成清单（需要的话在导出选项里勾选）");
+    } else {
+      lines.push("这次没有可导出的文件，也没有生成清单");
+    }
     showExportResult(lines.join("<br>"));
-    elExportReveal.hidden = false;
+    elExportReveal.textContent =
+      beside && summary.manifests.length > 0 ? "打开第一份清单所在文件夹" : "打开目标文件夹";
+    elExportReveal.hidden = summary.manifests.length === 0 && summary.dirs.length === 0;
     setHint(`导出完成（用时 ${(summary.elapsedMs / 1000).toFixed(1)} 秒）。原片一张没动。`);
   } catch (e) {
     showExportResult(`导出失败：${escapeHtml(String(e))}`);

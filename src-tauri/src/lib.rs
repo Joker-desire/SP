@@ -14,7 +14,7 @@ mod paths;
 mod thumb;
 
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1926,7 +1926,7 @@ async fn list_pair_ids(
 // 导出
 //
 // 原则：「原片只读」。导出一律是**复制**，不删、不移、不改名。
-// 淘汰的照片也只是在清单里记一笔，真正的删除永远留给用户自己动手——
+// 淘汰的照片也只记进清单（勾了才写），真正的删除永远留给用户自己动手——
 // 那张照片只被拍过一次，程序没有资格替他做这个决定。
 // ---------------------------------------------------------------------------
 
@@ -1938,6 +1938,7 @@ struct ExportFile {
 }
 
 /// 一条一次快门的导出记录：元数据 + 它涉及的所有原文件。
+#[derive(Clone)]
 struct ExportPair {
     pair_key: String,
     decision: String,
@@ -1982,6 +1983,63 @@ impl FileScope {
 
 /// 重命名模板的默认形式：保持原文件名。
 const DEFAULT_NAME_TEMPLATE: &str = "{name}";
+
+/// 「导出到原文件夹」时子文件夹的默认名字。
+const DEFAULT_EXPORT_FOLDER: &str = "精选";
+
+/// 导出目标：一个固定目录，或每张照片各自回原目录的子文件夹。
+enum ExportTarget {
+    Fixed(PathBuf),
+    Beside { folder: String },
+}
+
+/// 校验用户填的子文件夹名。
+///
+/// 它是单层目录名，不是路径：挡住分隔符与 Windows 保留字符，
+/// 免得一个 `../` 把导出写到原目录树外面去。Windows 上不能以点结尾，
+/// 设备名（CON / NUL / COM1 …）也不能当目录名，两边系统一起遵守。
+fn validate_export_folder(raw: Option<&str>) -> Result<String, String> {
+    let name = raw
+        .unwrap_or(DEFAULT_EXPORT_FOLDER)
+        .trim()
+        .trim_end_matches('.')
+        .trim();
+    if name.is_empty() {
+        return Err("文件夹名不能为空".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("文件夹名最多 64 个字符".into());
+    }
+    if name == "." || name == ".." {
+        return Err("文件夹名不能是 . 或 ..".into());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("文件夹名不能包含控制字符".into());
+    }
+    const BAD: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    if name.chars().any(|c| BAD.contains(&c)) {
+        return Err("文件夹名不能包含 / \\ : * ? \" < > |".into());
+    }
+    let head = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&head.as_str()) {
+        return Err("这个文件夹名在 Windows 上是系统保留字".into());
+    }
+    Ok(name.to_string())
+}
+
+/// 原文件所在目录 + 子文件夹名。磁盘根目录不做目标，
+/// 免得脏路径把照片撒到 `/` 或盘符根下。
+fn beside_dir(path: &str, folder: &str) -> Option<PathBuf> {
+    let parent = Path::new(path).parent()?;
+    if !parent.is_absolute() || parent.parent().is_none() {
+        return None;
+    }
+    Some(parent.join(folder))
+}
 
 /// 模板里能用的变量，按顺序填进 `render_name`。
 struct NameCtx<'a> {
@@ -2062,8 +2120,14 @@ fn split_ext(path: &str) -> (String, String) {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportSummary {
+    /// 第一个目标目录；兼容旧调用，新 UI 用下面的 dirs
     dest: String,
+    /// 第一份清单；兼容旧调用，新 UI 用下面的 manifests
     manifest: String,
+    /// 实际写到的所有目标目录（beside 模式下一批照片可能落进多个文件夹）
+    dirs: Vec<String>,
+    /// 每份清单的路径，与 dirs 一一对应
+    manifests: Vec<String>,
     /// 参与导出的照片数（一次快门算一张）
     photos: usize,
     /// 涉及的原文件数（NEF + JPG 分开算）
@@ -2085,14 +2149,18 @@ struct ExportProgress {
     total: usize,
 }
 
-/// 按筛选条件把照片导出到目标文件夹。
-///
-/// `mode`：
-/// - `copy`：把配对涉及的**全部原文件**复制过去（NEF 和 JPG 都算），再写一份 CSV 清单
-/// - `list`：只写 CSV 清单，不碰任何文件
-///
-/// 两种模式都写清单。清单才是这个功能的底线——即使一个文件都没复制，
-/// 它也把「留下了哪些、淘汰了哪些」变成了一份可以交给别人、可以留档的东西。
+// 按筛选条件把照片导出到目标文件夹。
+//
+// `mode`：
+// - `copy`：把配对涉及的**全部原文件**复制过去（NEF 和 JPG 都算）
+// - `list`：只写 CSV 清单，不碰任何文件
+// - `beside`：每张照片复制到自己原文件所在目录下的子文件夹（默认「精选」），
+//   一批照片可能落到多个目录
+//
+// 清单是**可选**的（默认不写）：勾选后 copy / beside 每个目标目录各写一份，
+// list 模式本来就是出清单，始终写。清单把「留下了哪些、淘汰了哪些」变成
+// 一份可以交给别人、可以留档的东西。
+
 /// 导出目标目录的合法性检查。
 ///
 /// 前端走的是系统目录选择框，正常路径一定合规；这里挡的是 command 被别处
@@ -2126,9 +2194,22 @@ async fn export_selection(
     scope: Option<String>,
     // 重命名模板，默认 {name}（保持原文件名）
     template: Option<String>,
+    // beside 模式的子文件夹名，默认「精选」
+    folder: Option<String>,
+    // 是否额外写清单 CSV，默认不写；list 模式本身就是要清单，始终写
+    write_manifest: Option<bool>,
 ) -> Result<ExportSummary, String> {
     let db = state.db.clone();
-    let dest = validate_export_dest(&dest)?;
+    let write_manifest = mode == "list" || write_manifest.unwrap_or(false);
+    // beside 模式没有用户选的目标目录，dest 由每张原文件的父目录推导；
+    // 另外两种模式仍走原来的目录选择与安全校验。
+    let target = if mode == "beside" {
+        ExportTarget::Beside {
+            folder: validate_export_folder(folder.as_deref())?,
+        }
+    } else {
+        ExportTarget::Fixed(validate_export_dest(&dest)?)
+    };
     let filter = filter.unwrap_or_default();
     let scope = FileScope::parse(scope.as_deref().unwrap_or("both"));
     let template = template
@@ -2139,12 +2220,13 @@ async fn export_selection(
         .to_string();
     tauri::async_runtime::spawn_blocking(move || -> Result<ExportSummary, String> {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        let copy_files = mode == "copy";
-        export_rows(
+        let copy_files = mode != "list";
+        export_rows_with_target(
             &conn,
             &filter,
-            &dest,
+            &target,
             copy_files,
+            write_manifest,
             scope,
             &template,
             // 推送失败不是错误：窗口关了而已，复制该继续跑完
@@ -2160,6 +2242,8 @@ async fn export_selection(
 
 /// 导出主体。进度用回调上报而不是直接拿 AppHandle——
 /// 这样这个函数不依赖 Tauri 运行时，测试里可以直接调。
+/// 正式命令走 `export_rows_with_target`；这个固定目录的薄封装只给老测试用。
+#[cfg(test)]
 fn export_rows<F>(
     conn: &Connection,
     filter: &PairFilter,
@@ -2172,11 +2256,36 @@ fn export_rows<F>(
 where
     F: Fn(ExportProgress),
 {
+    export_rows_with_target(
+        conn,
+        filter,
+        &ExportTarget::Fixed(dest.to_path_buf()),
+        copy_files,
+        true,
+        scope,
+        template,
+        on_progress,
+    )
+}
+
+/// 真正干活的导出主体。目标目录可以是固定的，也可以逐文件从原路径推导——
+/// 「导出到原文件夹」模式下，一次导出可能同时写好几个「精选」文件夹。
+fn export_rows_with_target<F>(
+    conn: &Connection,
+    filter: &PairFilter,
+    target: &ExportTarget,
+    copy_files: bool,
+    write_manifest: bool,
+    scope: FileScope,
+    template: &str,
+    on_progress: F,
+) -> anyhow::Result<ExportSummary>
+where
+    F: Fn(ExportProgress),
+{
     use anyhow::Context;
 
     let t0 = std::time::Instant::now();
-    std::fs::create_dir_all(dest)
-        .with_context(|| format!("无法创建目标文件夹：{}", dest.display()))?;
 
     on_progress(ExportProgress {
         phase: "listing",
@@ -2185,19 +2294,74 @@ where
     });
 
     let pairs = collect_export_pairs(conn, filter, scope)?;
-
     let files_total: usize = pairs.iter().map(|p| p.files.len()).sum();
     let mut copied = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut bytes = 0u64;
 
+    // 目标目录 -> 要写进这一份清单的照片下标。BTreeMap 保证顺序稳定。
+    // 配对理论上都在同一父目录，但按文件逐个归桶能兜住脏数据。
+    let mut buckets: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    let mut orphans: Vec<usize> = Vec::new();
+    match target {
+        ExportTarget::Fixed(dir) => {
+            buckets.insert(dir.clone(), (0..pairs.len()).collect());
+        }
+        ExportTarget::Beside { folder } => {
+            for (idx, pair) in pairs.iter().enumerate() {
+                let mut dirs = BTreeSet::new();
+                for f in &pair.files {
+                    if let Some(dir) = beside_dir(&f.path, folder) {
+                        dirs.insert(dir);
+                    }
+                }
+                if dirs.is_empty() {
+                    // 文件已不在磁盘上，没有父目录可归属。塞进第一份清单，
+                    // 至少不会让「文件缺失」这一行悄悄消失。
+                    orphans.push(idx);
+                }
+                for dir in dirs {
+                    buckets.entry(dir).or_default().push(idx);
+                }
+            }
+            if let Some(first) = buckets.keys().next().cloned() {
+                let ids = buckets.get_mut(&first).unwrap();
+                ids.extend(orphans);
+                ids.sort_unstable();
+                ids.dedup();
+            }
+        }
+    }
+
     if copy_files {
         let mut done = 0usize;
+        let mut made_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for (idx, pair) in pairs.iter().enumerate() {
             let (date, time) = split_datetime(pair.taken_at_text.as_deref());
             for f in &pair.files {
                 done += 1;
+                let dir = match target {
+                    ExportTarget::Fixed(dir) => dir.clone(),
+                    ExportTarget::Beside { folder } => match beside_dir(&f.path, folder) {
+                        Some(dir) => dir,
+                        None => {
+                            failed += 1;
+                            continue;
+                        }
+                    },
+                };
+                if !made_dirs.contains(&dir) {
+                    match std::fs::create_dir_all(&dir) {
+                        Ok(()) => {
+                            made_dirs.insert(dir.clone());
+                        }
+                        Err(_) => {
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                }
                 let src_path = Path::new(&f.path);
                 let (stem, ext) = split_ext(&f.path);
                 let name = render_name(
@@ -2214,10 +2378,10 @@ where
                     },
                 );
 
-                match plan_target(dest, &name, f.size as u64) {
+                match plan_target(&dir, &name, f.size as u64) {
                     // 已经复制过同一份（同名同大小），这一遍就跳过
                     None => skipped += 1,
-                    Some(target) => match std::fs::copy(src_path, &target) {
+                    Some(target_path) => match std::fs::copy(src_path, &target_path) {
                         Ok(n) => {
                             copied += 1;
                             bytes += n;
@@ -2237,19 +2401,36 @@ where
         }
     }
 
-    on_progress(ExportProgress {
-        phase: "manifest",
-        done: 0,
-        total: pairs.len(),
-    });
-
-    let manifest_path = dest.join("选片清单.csv");
-    std::fs::write(&manifest_path, manifest_csv(&pairs))
-        .with_context(|| format!("无法写入清单：{}", manifest_path.display()))?;
+    let mut dirs_out: Vec<String> = Vec::new();
+    let mut manifests: Vec<String> = Vec::new();
+    if write_manifest {
+        on_progress(ExportProgress {
+            phase: "manifest",
+            done: 0,
+            total: pairs.len(),
+        });
+        for (dir, ids) in &buckets {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("无法创建目标文件夹：{}", dir.display()))?;
+            let manifest_path = dir.join("选片清单.csv");
+            let subset: Vec<ExportPair> = ids.iter().map(|&i| pairs[i].clone()).collect();
+            std::fs::write(&manifest_path, manifest_csv(&subset))
+                .with_context(|| format!("无法写入清单：{}", manifest_path.display()))?;
+            dirs_out.push(dir.to_string_lossy().to_string());
+            manifests.push(manifest_path.to_string_lossy().to_string());
+        }
+    } else {
+        dirs_out = buckets
+            .keys()
+            .map(|d| d.to_string_lossy().to_string())
+            .collect();
+    }
 
     Ok(ExportSummary {
-        dest: dest.to_string_lossy().to_string(),
-        manifest: manifest_path.to_string_lossy().to_string(),
+        dest: dirs_out.first().cloned().unwrap_or_default(),
+        manifest: manifests.first().cloned().unwrap_or_default(),
+        dirs: dirs_out,
+        manifests,
         photos: pairs.len(),
         files: files_total,
         copied,
@@ -3428,6 +3609,27 @@ mod tests {
         (dir, db)
     }
 
+    /// 两个子文件夹各一组同名 JPG+NEF，一次扫描进同一个库，全部标保留。
+    /// 同名不同内容才能测出「各自回各自目录」，串到一个目录就会撞名。
+    fn seeded_two_folders(name: &str) -> (std::path::PathBuf, Arc<Mutex<Connection>>) {
+        let root = temp_dir(name);
+        for sub in ["A", "B"] {
+            let dir = root.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("DSC_0001.NEF"), format!("nef-{sub}")).unwrap();
+            std::fs::write(dir.join("DSC_0001.JPG"), format!("jpg-{sub}")).unwrap();
+        }
+        let db = Arc::new(Mutex::new(db::open_in_memory().unwrap()));
+        indexer::scan(&root, &db).unwrap();
+        let ids: Vec<i64> = cards(&db, PairFilter::default())
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids.len(), 2, "两组快门都要入库");
+        apply_decision_rows(&mut db.lock().unwrap(), &ids, Some("keep"), None, None).unwrap();
+        (root, db)
+    }
+
     fn count(conn: &Arc<Mutex<Connection>>, filter: PairFilter) -> i64 {
         query_pairs(&conn.lock().unwrap(), &filter, 100, 0)
             .unwrap()
@@ -4532,6 +4734,146 @@ mod tests {
         .unwrap();
         assert_eq!(again.copied, 0);
         assert_eq!(again.skipped, 2, "同名同大小的文件应当跳过");
+
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn validate_export_folder_rejects_unsafe_names() {
+        assert_eq!(validate_export_folder(None).unwrap(), DEFAULT_EXPORT_FOLDER);
+        assert_eq!(validate_export_folder(Some("  挑出来的  ")).unwrap(), "挑出来的");
+        for bad in [
+            "", "   ", ".", "..", "...", "a/b", "a\\b", "../x", "C:", "a:b", "a*b", "a?b",
+            "a\"b", "a<b", "a>b", "a|b", "CON", "com1.txt", "a\u{0000}b",
+        ] {
+            assert!(validate_export_folder(Some(bad)).is_err(), "不该放过 {bad:?}");
+        }
+    }
+
+    /// 一批照片来自两个文件夹时，各自落进各自的「精选」，清单也各写一份。
+    #[test]
+    fn export_beside_writes_each_folder_its_own_manifest() {
+        let (root, conn) = seeded_two_folders("export-beside");
+        let target = ExportTarget::Beside {
+            folder: DEFAULT_EXPORT_FOLDER.into(),
+        };
+        let filter = by_mark(Some("keep"), None);
+
+        let s = export_rows_with_target(
+            &conn.lock().unwrap(),
+            &filter,
+            &target,
+            true,
+            true,
+            FileScope::Both,
+            DEFAULT_NAME_TEMPLATE,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(s.photos, 2);
+        assert_eq!(s.files, 4);
+        assert_eq!(s.copied, 4);
+        assert_eq!(s.failed, 0);
+        assert_eq!(s.dirs.len(), 2, "两个来源目录各写各的");
+        assert_eq!(s.manifests.len(), 2);
+
+        for sub in ["A", "B"] {
+            let besided = root.join(sub).join(DEFAULT_EXPORT_FOLDER);
+            assert!(besided.join("DSC_0001.NEF").exists());
+            assert!(besided.join("DSC_0001.JPG").exists());
+            assert!(besided.join("选片清单.csv").exists());
+
+            let csv = std::fs::read_to_string(besided.join("选片清单.csv")).unwrap();
+            let mine = root.join(sub).join("DSC_0001.NEF").to_string_lossy().to_string();
+            let other = root
+                .join(if sub == "A" { "B" } else { "A" })
+                .join("DSC_0001.NEF")
+                .to_string_lossy()
+                .to_string();
+            assert!(csv.contains(&mine), "清单要含本目录的原路径");
+            assert!(!csv.contains(&other), "清单不能混进另一个目录的照片");
+            // 原片仍在原处，没被移动或改名
+            assert!(root.join(sub).join("DSC_0001.NEF").exists());
+        }
+
+        // 再导一遍：同名同大小全部跳过，不能滚出 -1 副本
+        let again = export_rows_with_target(
+            &conn.lock().unwrap(),
+            &filter,
+            &target,
+            true,
+            true,
+            FileScope::Both,
+            DEFAULT_NAME_TEMPLATE,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(again.copied, 0);
+        assert_eq!(again.skipped, 4);
+        for sub in ["A", "B"] {
+            let besided = root.join(sub).join(DEFAULT_EXPORT_FOLDER);
+            assert!(!besided.join("DSC_0001-1.NEF").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_beside_uses_custom_folder_name() {
+        let (root, conn) = seeded_two_folders("export-beside-custom");
+        let target = ExportTarget::Beside {
+            folder: "挑出来的".into(),
+        };
+        let s = export_rows_with_target(
+            &conn.lock().unwrap(),
+            &by_mark(Some("keep"), None),
+            &target,
+            true,
+            false,
+            FileScope::Both,
+            DEFAULT_NAME_TEMPLATE,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(s.dirs.len(), 2);
+        assert!(root.join("A").join("挑出来的").join("DSC_0001.NEF").exists());
+        assert!(root.join("B").join("挑出来的").join("DSC_0001.JPG").exists());
+        assert!(!root.join("A").join(DEFAULT_EXPORT_FOLDER).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 清单默认关：文件照常复制，但不写 CSV，也不上报清单路径。
+    #[test]
+    fn export_without_manifest_copies_files_but_writes_no_csv() {
+        let (src_dir, conn) = seeded("export-no-manifest");
+        let card = first_card(&conn);
+        apply_decision_rows(
+            &mut conn.lock().unwrap(),
+            &[card.id],
+            Some("keep"),
+            None,
+            None,
+        )
+        .unwrap();
+        let dest = temp_dir("export-no-manifest-dest");
+        let s = export_rows_with_target(
+            &conn.lock().unwrap(),
+            &by_mark(Some("keep"), None),
+            &ExportTarget::Fixed(dest.clone()),
+            true,
+            false,
+            FileScope::Both,
+            DEFAULT_NAME_TEMPLATE,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(s.copied, 2);
+        assert!(s.manifest.is_empty());
+        assert!(s.manifests.is_empty());
+        assert!(!dest.join("选片清单.csv").exists());
+        assert_eq!(s.dirs, vec![dest.to_string_lossy().to_string()]);
 
         let _ = std::fs::remove_dir_all(&dest);
         let _ = std::fs::remove_dir_all(&src_dir);
