@@ -636,7 +636,41 @@
                 <span class="choice-main">只生成清单 CSV</span>
                 <span class="choice-note">不复制任何文件，拿到一份可留档的表格</span>
               </label>
+              <label class="choice">
+                <input type="radio" name="mode" value="beside" />
+                <span class="choice-main">复制到原片文件夹的子文件夹</span>
+                <span class="choice-note">每张照片回到自己的文件夹，不用再选目标目录</span>
+              </label>
             </div>
+          </div>
+
+          <div class="field" id="export-manifest-field">
+            <span class="field-label">清单 CSV</span>
+            <div class="choices">
+              <label class="choice">
+                <input type="checkbox" id="export-manifest" />
+                <span class="choice-main">同时生成选片清单 CSV</span>
+                <span class="choice-note">默认不生成；勾选后每个目标文件夹各写一份</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field" id="export-folder-field" hidden>
+            <span class="field-label">子文件夹名</span>
+            <input
+              class="input"
+              id="export-folder"
+              type="text"
+              value="精选"
+              spellcheck="false"
+              autocomplete="off"
+              maxlength="64"
+            />
+            <span class="field-hint">
+              只在「复制到原片文件夹」时使用：每张照片复制到它原片所在文件夹的这个子文件夹里，
+              每个子文件夹各写一份清单。注意：之后重扫勾选目录时，这些副本会被当成新照片入库，
+              别对库里的副本再次导出。
+            </span>
           </div>
 
           <div class="field">
